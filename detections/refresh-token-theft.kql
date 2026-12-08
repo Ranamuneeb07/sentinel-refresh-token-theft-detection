@@ -1,0 +1,70 @@
+// Environment-aware session detection for successful Entra non-interactive records.
+let recentPeriod = 30m;
+let totalPeriod = 14d;
+let recentFrom = ago(recentPeriod);
+let unseen = (observed:string, known:dynamic) {
+    coalesce(isnotempty(observed) and array_length(known) > 0
+        and not(set_has_element(known, observed)), false)
+};
+let signInContext =
+    AADNonInteractiveUserSignInLogs
+    | where TimeGenerated >= ago(totalPeriod) and ResultType == "0"
+    | where isnotempty(AADTenantId) and isnotempty(UserId)
+    | project TimeGenerated, AADTenantId, UserId, UserPrincipalName, SessionId,
+              UniqueTokenIdentifier, IPAddress, AppId, AppDisplayName, ResourceIdentity,
+              ResourceDisplayName, ASN = tostring(AutonomousSystemNumber),
+              Country = toupper(coalesce(tostring(parse_json(LocationDetails).countryOrRegion), Location)),
+              DeviceId = tolower(tostring(parse_json(DeviceDetail).deviceId)),
+              RiskDetected = coalesce(IsRisky, false)
+                  or RiskLevelDuringSignIn in~ ("medium", "high")
+                  or RiskLevelAggregated in~ ("medium", "high")
+                  or RiskState in~ ("atRisk", "confirmedCompromised");
+let recentWithKey = materialize(
+    signInContext
+    | where TimeGenerated >= recentFrom
+    | extend SessionKey = case(
+          isnotempty(SessionId), strcat("SID:", SessionId),
+          isnotempty(UniqueTokenIdentifier), strcat("UTI:", UniqueTokenIdentifier),
+          "")
+    | where isnotempty(SessionKey)
+    | project-away SessionId, UniqueTokenIdentifier
+);
+let diverseSessions =
+    recentWithKey
+    | summarize SignInCount = count(), IPs = make_set(IPAddress),
+                ASNs = make_set_if(ASN, isnotempty(ASN) and ASN != "0"),
+                Countries = make_set_if(Country, isnotempty(Country))
+        by AADTenantId, UserId, SessionKey
+    | extend UniqueASNs = array_length(ASNs), UniqueCountries = array_length(Countries)
+    | where UniqueASNs >= 2 or UniqueCountries >= 2;
+let priorBehaviour =
+    signInContext
+    | where TimeGenerated < recentFrom
+    | summarize BaselineDays = dcount(bin(TimeGenerated, 1d)),
+                KnownASNs = make_set_if(ASN, isnotempty(ASN) and ASN != "0"),
+                KnownCountries = make_set_if(Country, isnotempty(Country)),
+                KnownApps = make_set_if(AppId, isnotempty(AppId)),
+                KnownResources = make_set_if(ResourceIdentity, isnotempty(ResourceIdentity)),
+                KnownDevices = make_set_if(DeviceId, isnotempty(DeviceId))
+        by AADTenantId, UserId
+    | where BaselineDays >= 7;
+recentWithKey
+| join kind=inner diverseSessions on AADTenantId, UserId, SessionKey
+| join kind=inner priorBehaviour on AADTenantId, UserId
+| extend NewASN = ASN != "0" and unseen(ASN, KnownASNs),
+         NewCountry = unseen(Country, KnownCountries), NewApp = unseen(AppId, KnownApps),
+         NewResource = unseen(ResourceIdentity, KnownResources), DeviceIsNew = unseen(DeviceId, KnownDevices)
+| where (UniqueASNs >= 2 and NewASN) or (UniqueCountries >= 2 and NewCountry)
+| where NewApp or NewResource or DeviceIsNew or RiskDetected
+| extend DetectionReason = strcat(
+      iff(NewASN, "New ASN; ", ""), iff(NewCountry, "New country; ", ""),
+      iff(NewApp, "New application; ", ""), iff(NewResource, "New resource; ", ""),
+      iff(DeviceIsNew, "New device; ", ""), iff(RiskDetected, "Identity risk; ", ""))
+| summarize SuspiciousEvents = count(), SuspiciousIPs = make_set(IPAddress),
+            DetectionReasons = make_set(DetectionReason), arg_max(TimeGenerated, *)
+    by AADTenantId, UserId, SessionKey
+| project TimeGenerated, UserPrincipalName, AADTenantId, UserId, SessionKey, DetectionReasons,
+          SignInCount, SuspiciousEvents, UniqueASNs, UniqueCountries, ASNs, Countries, IPs,
+          SuspiciousIPs, IPAddress, ASN, Country, AppDisplayName, ResourceDisplayName, DeviceId,
+          RiskDetected, BaselineDays, KnownASNs, KnownCountries, AccountCustomEntity = UserPrincipalName,
+          IPCustomEntity = IPAddress

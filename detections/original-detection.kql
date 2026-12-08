@@ -1,0 +1,12 @@
+// Independently recreated reference for the original threshold.
+let recentPeriod = 30m;
+let minimumRecords = 20;
+let minimumIPs = 3;
+AADNonInteractiveUserSignInLogs
+| where TimeGenerated > ago(recentPeriod) and ResultType == "0"
+| summarize SignInCount = count(), UniqueIPs = dcount(IPAddress),
+            IPList = make_set(IPAddress, 10), AppList = make_set(AppDisplayName, 5)
+    by UserPrincipalName
+| where SignInCount >= minimumRecords and UniqueIPs >= minimumIPs
+| project UserPrincipalName, SignInCount, UniqueIPs, IPList, AppList,
+          AccountCustomEntity = UserPrincipalName, IPCustomEntity = tostring(IPList[0])
