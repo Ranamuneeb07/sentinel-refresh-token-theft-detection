@@ -1,0 +1,7 @@
+.env
+.env.*
+workspace-exports/
+local-validation/
+*.csv
+*.ndjson
+*.log
